@@ -231,6 +231,7 @@ export async function handle(req, res) {
   } catch (e) {
     const status = e.status || 500;
     if (status >= 500) console.error(`[${config.serverId}]`, req.method, p, e);
-    if (!res.headersSent) json(res, status, { error: status >= 500 ? "Server error. Try again shortly." : e.message });
+    const msg = !pool ? "The server isn't connected to its database yet (DATABASE_URL is not set). Ask your admin." : "Server error. Try again shortly.";
+    if (!res.headersSent) json(res, status, { error: status >= 500 ? msg : e.message });
   }
 }

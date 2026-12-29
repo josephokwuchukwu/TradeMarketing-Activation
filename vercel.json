@@ -1,6 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
+  "regions": [
+    "fra1"
+  ],
   "buildCommand": "sh scripts/vercel-build.sh",
   "outputDirectory": "public",
   "installCommand": "npm install --omit=dev",
