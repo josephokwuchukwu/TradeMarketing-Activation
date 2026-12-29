@@ -49,6 +49,8 @@ export function canWrite(user, coll, before, after) {
   }
   if (user.role === "ba") {
     if (coll === "entries") return rec.baId === user.id && (!before || before.baId === user.id) ? null : "Ambassadors log their own activations only";
+    // An ambassador at an outlet that isn't on their list adds it (from their GPS) when they log there.
+    if (coll === "outlets" && !before && after) return after.source === "Ambassador" ? null : "Ambassadors can only add the outlet they're at";
     if (coll === "users" && rec.id === user.id && after) {
       const same = k => (before?.[k] ?? null) === (after[k] ?? null);
       return ["role", "vendorId", "disabled", "login", "supervisorId"].every(same) ? null : "You can only change your own PIN";

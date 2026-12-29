@@ -851,13 +851,25 @@ const DB = (() => {
 })();
 const COLLS = ["vendors", "users", "outlets", "entries", "folders"];
 const S = { vendors: [], users: [], outlets: [], entries: [], folders: [] };
+// Records can arrive from the server, a spreadsheet or an older version of the app with fields missing.
+// Fill in the lists and names every screen expects, so one incomplete record can't break a page.
+const ARR = { vendors: ["brands"], outlets: ["brands", "baIds"], entries: ["photos"] };
+function fixRec(c, r) {
+  if (!r || typeof r !== "object") return null;
+  for (const k of ARR[c] || []) if (!Array.isArray(r[k])) r[k] = r[k] == null || r[k] === "" ? [] : [].concat(r[k]);
+  if (c !== "entries" && r.name == null) r.name = c === "users" ? (r.login || "Unnamed") : "Unnamed";
+  if (c === "vendors" && !r.color) r.color = "#FFD300";
+  if (c === "users" && r.login == null) r.login = "";
+  return r;
+}
+const fixAll = c => { S[c] = (S[c] || []).map(r => fixRec(c, r)).filter(Boolean); };
 const bc = "BroadcastChannel" in window ? new BroadcastChannel("trade-activate") : null;
 async function save(...colls) {
   for (const c of colls) await DB.put("kv", c, S[c]);
   if (bc) bc.postMessage({ colls });
   Cloud.track(colls);
 }
-if (bc) bc.onmessage = async e => { for (const c of e.data.colls || []) S[c] = (await DB.get("kv", c)) || []; if (me()) refresh(); };
+if (bc) bc.onmessage = async e => { for (const c of e.data.colls || []) { S[c] = (await DB.get("kv", c)) || []; fixAll(c); } if (me()) refresh(); };
 const photoCache = new Map();
 async function photo(id) {
   if (photoCache.has(id)) return photoCache.get(id);
@@ -894,10 +906,13 @@ const Cloud = (() => {
       return b;
     } finally { clearTimeout(tm); }
   }
-  async function load() {
-    if (loaded) return; loaded = true;
-    seq = (await DB.get("kv", "cloudSeq")) || "0"; snap = (await DB.get("kv", "cloudSnap")) || {};
-    outbox = (await DB.get("kv", "outbox")) || []; photoBox = (await DB.get("kv", "photoBox")) || []; pwSent = (await DB.get("kv", "pwSent")) || {};
+  let loading = null;
+  function load() {
+    return loading ||= (async () => {
+      seq = (await DB.get("kv", "cloudSeq")) || "0"; snap = (await DB.get("kv", "cloudSnap")) || {};
+      outbox = (await DB.get("kv", "outbox")) || []; photoBox = (await DB.get("kv", "photoBox")) || []; pwSent = (await DB.get("kv", "pwSent")) || {};
+      loaded = true;
+    })();
   }
   const persist = () => Promise.all([DB.put("kv", "cloudSeq", seq), DB.put("kv", "cloudSnap", snap), DB.put("kv", "outbox", outbox), DB.put("kv", "photoBox", photoBox), DB.put("kv", "pwSent", pwSent)]);
   const strip = r => { const { pw, ...rest } = r; return rest; };
@@ -906,6 +921,7 @@ const Cloud = (() => {
   // Called by save(): works out which records changed since the server last saw them.
   function track(colls) {
     if (!on() || !token) return;
+    if (!loaded) { load().then(() => track(colls)); return; }
     for (const c of colls) {
       if (!COLLS.includes(c)) continue;
       const prev = snap[c] || {}, cur = {};
@@ -958,9 +974,10 @@ const Cloud = (() => {
           changed.add(x.coll);
           if (outbox.some(o => o.coll === x.coll && o.id === x.id)) continue; // a newer local change is waiting to be sent
           snap[x.coll] = snap[x.coll] || {};
-          if (fresh) { if (!x.deleted) fresh[x.coll].push(x.data); continue; }
+          if (!x.deleted) x.data = fixRec(x.coll, x.data);
+          if (fresh) { if (!x.deleted && x.data) fresh[x.coll].push(x.data); continue; }
           const i = S[x.coll].findIndex(r => r.id === x.id);
-          if (x.deleted) { if (i >= 0) S[x.coll].splice(i, 1); delete snap[x.coll][x.id]; continue; }
+          if (x.deleted || !x.data) { if (i >= 0) S[x.coll].splice(i, 1); delete snap[x.coll][x.id]; continue; }
           const local = i >= 0 ? S[x.coll][i] : null;
           const rec = local && local.pw && x.coll === "users" ? { ...x.data, pw: local.pw } : x.data;
           if (i >= 0) S[x.coll][i] = rec; else S[x.coll].push(rec);
@@ -1051,13 +1068,19 @@ const Cloud = (() => {
       } else { currentId = u.id; await pull(false); }
       return S.users.find(x => x.id === r.user.id) || u;
     },
+    // Is this account one the server sent to this device? (Only those may sign in offline.)
+    async known(id) { await load(); return !!(snap.users && id in snap.users); },
     async logout() { stop(); if (token && on()) req("/api/logout", { method: "POST" }).catch(() => { }); token = null; ls.set("ta.token", null); setState(on() ? "signedout" : "local"); },
     setApi(url) { ls.set("ta.apiUrl", url ? url.trim() : null); emit(); },
     // Admin: send everything this device held before it joined the cloud (or right now, if it never did).
     async uploadDevice(progress) {
       const src = (await DB.get("kv", "deviceBackup")) || Object.fromEntries(COLLS.map(c => [c, S[c]]));
-      const changes = [];
-      for (const c of COLLS) for (const r of src[c] || []) changes.push({ coll: c, id: r.id, data: r, keepSecret: true });
+      const changes = [], demoPw = new Set(await Promise.all(["Admin@123", "Manager@123", "Super@123", "1234"].map(sha)));
+      let skipped = 0;
+      for (const c of COLLS) for (const r of src[c] || []) {
+        if (!r || !r.id || (c === "users" && (r.id === OWNER.id || demoPw.has(r.pw))) || (c === "entries" && r.demo)) { skipped++; continue; }
+        changes.push({ coll: c, id: r.id, data: r, keepSecret: true });
+      }
       let done = 0, refused = 0;
       for (let i = 0; i < changes.length; i += 400) {
         const r = await req("/api/sync", { method: "POST", body: { changes: changes.slice(i, i + 400) }, timeout: 60000 });
@@ -1071,7 +1094,7 @@ const Cloud = (() => {
         sent++; progress && progress(`Uploaded ${sent} photos…`);
       }
       await pull(true);
-      return { records: done, refused, photos: sent };
+      return { records: done, refused, photos: sent, skipped };
     },
     // Asks the load balancer (or each server) how servers 1, 2 and 3 are doing.
     async status() {
@@ -1516,7 +1539,8 @@ $("#loginForm").addEventListener("submit", async e => {
     toast("Can't reach the server. Signing in with this phone's saved copy; changes will sync later.");
   }
   const digits = id.replace(/\D/g, "");
-  const u = S.users.find(x => x.login.toLowerCase() === id || (x.role === "ba" && x.email && x.email.toLowerCase() === id) || (x.role === "ba" && digits.length >= 10 && (x.phone || "").replace(/\D/g, "") === digits));
+  const u = S.users.find(x => String(x.login || "").toLowerCase() === id || (x.role === "ba" && x.email && x.email.toLowerCase() === id) || (x.role === "ba" && digits.length >= 10 && (x.phone || "").replace(/\D/g, "") === digits));
+  if (u && Cloud.on() && !(await Cloud.known(u.id))) return $("#l-err").textContent = "Can't reach the server, and this account hasn't signed in on this device before. Connect to the internet and try again.";
   if (!u || u.pw !== await sha(pw)) return $("#l-err").textContent = "That sign-in didn't match an account. Check the details and try again.";
   if (u.disabled) return $("#l-err").textContent = "This account has been switched off. Ask your vendor manager to turn it back on.";
   if (u.role !== loginRole) return $("#l-err").textContent = `This is a ${ROLE_INFO[u.role].label} account. Choose "${ROLE_INFO[u.role].label}" above and sign in again.`;
@@ -1549,7 +1573,7 @@ $("#acctBtn").onclick = () => {
       <div class="err full" id="pw-err" role="alert"></div>
       <div class="full" style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" type="button" id="pwCancel">Close</button><button class="btn primary" type="submit">Change ${word}</button></div>
     </form>
-    <p class="muted" style="font-size:12px;margin:0">The change applies on this device. Until the shared backend is connected, each phone or laptop keeps its own copy of the accounts.</p>`, m => {
+    <p class="muted" style="font-size:12px;margin:0">${Cloud.on() ? "The change is saved to the server, so it works on every phone and laptop." : "The change applies on this device. Until the shared server is connected, each phone or laptop keeps its own copy of the accounts."}</p>`, m => {
     $("#pwCancel", m).onclick = closeModal;
     $("#pwf", m).onsubmit = async e => {
       e.preventDefault();
@@ -1926,7 +1950,7 @@ function bindCloudCard(el) {
   const up = $("#devUpload", el); if (up) up.onclick = async () => {
     if (!up.dataset.sure) { up.dataset.sure = 1; up.textContent = "Tap again to upload everything"; return; }
     up.disabled = true;
-    try { const r = await Cloud.uploadDevice(m => up.textContent = m); toast(`Uploaded ${r.records} records and ${r.photos} photos${r.refused ? `; ${r.refused} refused` : ""}`); }
+    try { const r = await Cloud.uploadDevice(m => up.textContent = m); toast(`Uploaded ${r.records} records and ${r.photos} photos${r.refused ? `; ${r.refused} refused` : ""}${r.skipped ? `; skipped ${r.skipped} demo sign-ins and example entries` : ""}`); }
     catch (e) { toast("Upload stopped: " + e.message, true); }
     renderData();
   };
@@ -2289,7 +2313,7 @@ function showPreview(res, forVendor) {
 /* ---------- vendors & users (admin) ---------- */
 function renderVendors() {
   const el = $("#v-vendors");
-  el.innerHTML = `<div class="toolbar"><button class="btn primary" type="button" id="addVendor">Register a vendor</button><button class="btn" type="button" id="addBA">Add a brand ambassador</button><button class="btn" type="button" id="bulkUsers">${UP_SVG}Bulk upload ambassadors</button><button class="btn" type="button" id="addSup">Add a supervisor</button><span style="flex:1"></span><button class="btn sm danger" type="button" id="resetDemo">Reset example data</button></div>
+  el.innerHTML = `<div class="toolbar"><button class="btn primary" type="button" id="addVendor">Register a vendor</button><button class="btn" type="button" id="addBA">Add a brand ambassador</button><button class="btn" type="button" id="bulkUsers">${UP_SVG}Bulk upload ambassadors</button><button class="btn" type="button" id="addSup">Add a supervisor</button><span style="flex:1"></span>${Cloud.on() ? "" : `<button class="btn sm danger" type="button" id="resetDemo">Reset example data</button>`}</div>
     <div class="vcards">${liveVendors().map(v => {
       const mgr = S.users.filter(u => u.role === "manager" && u.vendorId === v.id && !u.disabled), bas = S.users.filter(u => u.role === "ba" && u.vendorId === v.id && !u.disabled);
       const es = S.entries.filter(e => e.vendorId === v.id);
@@ -2317,9 +2341,9 @@ function renderVendors() {
   $("#addBA").onclick = () => baForm(null);
   $("#bulkUsers").onclick = () => bulkUsers(null);
   $("#addSup").onclick = () => supForm(null, null);
-  $("#resetDemo").onclick = () => openModal(`<h3>Reset to the example data?</h3><p class="muted">This deletes every vendor, outlet, account, entry and photo stored in this browser and puts the example data back. It can't be undone.</p><div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" type="button" id="rsNo">Keep my data</button><button class="btn primary" type="button" id="rsYes">Reset</button></div>`, m => {
+  if ($("#resetDemo")) $("#resetDemo").onclick = () => openModal(`<h3>Reset to the example data?</h3><p class="muted">This deletes every vendor, outlet, account, entry and photo stored in this browser and puts the example data back. It can't be undone.</p><div style="display:flex;gap:10px;justify-content:flex-end"><button class="btn" type="button" id="rsNo">Keep my data</button><button class="btn primary" type="button" id="rsYes">Reset</button></div>`, m => {
     $("#rsNo", m).onclick = closeModal;
-    $("#rsYes", m).onclick = async () => { await DB.clear(); photoCache.clear(); await seedDemo(); closeModal(); toast("Example data restored"); refresh(); paintSamplePhotos(); };
+    $("#rsYes", m).onclick = async () => { if (Cloud.on()) return closeModal(); await DB.clear(); photoCache.clear(); await seedDemo(); closeModal(); toast("Example data restored"); refresh(); paintSamplePhotos(); };
   });
 }
 function deleteVendor(v) {
@@ -3085,7 +3109,7 @@ const city = (() => {
   let sig = "", pending = null, heatMax = 1, drapeDirty = true;
   // heat map: a glow painted onto the state tops wherever activations happened this week
   function drawHeat(es) {
-    const W = heatCv.width, H = heatCv.height, g = heatAcc.getContext("2d");
+    const W = heatCv.width, H = heatCv.height, g = heatAcc.getContext("2d", { willReadFrequently: true });
     g.globalCompositeOperation = "source-over"; g.fillStyle = "#000"; g.fillRect(0, 0, W, H); g.globalCompositeOperation = "lighter";
     const now = Date.now();
     es.forEach(e => {
@@ -3443,14 +3467,23 @@ const ready = new Promise(r => markReady = r);
 (async () => {
   paintThemeBtns(); renderLogin();
   await DB.open();
-  if (!(await DB.get("kv", "seeded"))) await seedDemo();
+  // A device that uses the shared server gets its data from there: it never makes example data or demo sign-ins,
+  // which would otherwise be uploaded with their public passwords.
+  const cloudDevice = Cloud.on();
+  if (!(await DB.get("kv", "seeded"))) {
+    if (cloudDevice) for (const k of ["seeded", "artVersion", "geoVersion", "staffVersion", "segVersion", "supVersion"]) await DB.put("kv", k, k === "seeded" ? 2 : 1);
+    else await seedDemo();
+  }
   else { for (const c of COLLS) S[c] = (await DB.get("kv", c)) || []; pendingPhotos = (await DB.get("kv", "pendingPhotos")) || []; }
-  await ensureOwner();
-  if ((await DB.get("kv", "artVersion")) !== 1) setTimeout(repaintExamplePhotos, 400);
-  if ((await DB.get("kv", "geoVersion")) !== 1) { await seedNational(); await save("outlets", "entries"); }
-  if ((await DB.get("kv", "staffVersion")) !== 1) { await seedStaffing(); await save("outlets"); }
-  if ((await DB.get("kv", "segVersion")) !== 1) { await seedSegments(); await save("outlets"); }
-  if ((await DB.get("kv", "supVersion")) !== 1) { await seedSupervisors(); await save("users"); }
+  COLLS.forEach(fixAll);
+  if (!cloudDevice) {
+    await ensureOwner();
+    if ((await DB.get("kv", "artVersion")) !== 1) setTimeout(repaintExamplePhotos, 400);
+    if ((await DB.get("kv", "geoVersion")) !== 1) { await seedNational(); await save("outlets", "entries"); }
+    if ((await DB.get("kv", "staffVersion")) !== 1) { await seedStaffing(); await save("outlets"); }
+    if ((await DB.get("kv", "segVersion")) !== 1) { await seedSegments(); await save("outlets"); }
+    if ((await DB.get("kv", "supVersion")) !== 1) { await seedSupervisors(); await save("users"); }
+  }
   alertQueue = (await DB.get("kv", "alertQueue")) || []; flushAlerts();
   readyDone = true; markReady();
   setTimeout(paintSamplePhotos, 50);

@@ -59,7 +59,7 @@ test("admin uploads data; managers and ambassadors see only their agency", { ski
   const changes = [
     { coll: "vendors", id: "v_a", data: { id: "v_a", name: "Agency A" } },
     { coll: "vendors", id: "v_b", data: { id: "v_b", name: "Agency B" } },
-    { coll: "users", id: "u_ma", data: { id: "u_ma", role: "manager", name: "Mgr A", login: "mgr@a.ng", vendorId: "v_a", pw: sha("Manager@123") } },
+    { coll: "users", id: "u_ma", data: { id: "u_ma", role: "manager", name: "Mgr A", login: "mgr@a.ng", vendorId: "v_a", pw: sha("Mgr@2468") } },
     { coll: "users", id: "u_ba1", data: { id: "u_ba1", role: "ba", name: "BA One", login: "BA-1", phone: "08031234567", vendorId: "v_a", pw: sha("1234") } },
     { coll: "outlets", id: "o1", data: { id: "o1", name: "Outlet A", vendorId: "v_a" } },
     { coll: "outlets", id: "o2", data: { id: "o2", name: "Outlet B", vendorId: "v_b" } }
@@ -67,7 +67,7 @@ test("admin uploads data; managers and ambassadors see only their agency", { ski
   const r = await call(0, "/api/sync", { method: "POST", token: admin, body: { changes } });
   assert.equal(r.status, 200); assert.equal(r.body.applied, 6); assert.deepEqual(r.body.rejected, []);
 
-  mgr = (await call(1, "/api/login", { method: "POST", body: { login: "MGR@a.ng", hash: sha("Manager@123") } })).body.token;
+  mgr = (await call(1, "/api/login", { method: "POST", body: { login: "MGR@a.ng", hash: sha("Mgr@2468") } })).body.token;
   ba = (await call(2, "/api/login", { method: "POST", body: { login: "0803 123 4567", hash: sha("1234") } })).body.token;
   assert.ok(mgr && ba);
 
@@ -79,8 +79,30 @@ test("admin uploads data; managers and ambassadors see only their agency", { ski
 
 test("a bulk upload doesn't reset passwords already on the server", { skip: !DB }, async () => {
   await call(0, "/api/sync", { method: "POST", token: admin, body: { changes: [{ coll: "users", id: "u_ma", keepSecret: true, data: { id: "u_ma", role: "manager", name: "Mgr A", login: "mgr@a.ng", vendorId: "v_a", pw: sha("Other@1") } }] } });
-  assert.equal((await call(0, "/api/login", { method: "POST", body: { login: "mgr@a.ng", hash: sha("Manager@123") } })).status, 200);
+  assert.equal((await call(0, "/api/login", { method: "POST", body: { login: "mgr@a.ng", hash: sha("Mgr@2468") } })).status, 200);
   assert.equal((await call(0, "/api/login", { method: "POST", body: { login: "mgr@a.ng", hash: sha("Other@1") } })).status, 401);
+});
+
+test("public demo passwords and the owner flag can't be used to take over accounts", { skip: !DB }, async () => {
+  // an admin (or a device's example data) can't give a manager a demo password
+  const r = await call(0, "/api/sync", { method: "POST", token: admin, body: { changes: [
+    { coll: "users", id: "u_demo", data: { id: "u_demo", role: "admin", name: "Demo", login: "admin@tradeactivate.app", pw: sha("Admin@123") } }
+  ] } });
+  assert.equal(r.body.applied, 0); assert.equal(r.body.rejected.length, 1);
+  assert.equal((await call(0, "/api/login", { method: "POST", body: { login: "admin@tradeactivate.app", hash: sha("Admin@123") } })).status, 401);
+  // a manager can't mark one of their ambassadors as the owner (which would stop admins switching it off)
+  await call(1, "/api/sync", { method: "POST", token: mgr, body: { changes: [
+    { coll: "users", id: "u_ba1", data: { id: "u_ba1", role: "ba", name: "BA One", login: "BA-1", phone: "08031234567", vendorId: "v_a", owner: true } }
+  ] } });
+  const seen = await call(0, "/api/sync?since=0", { token: admin });
+  assert.equal(seen.body.records.find(x => x.id === "u_ba1").data.owner, undefined);
+  const off = await call(0, "/api/sync", { method: "POST", token: admin, body: { changes: [
+    { coll: "users", id: "u_ba1", data: { ...seen.body.records.find(x => x.id === "u_ba1").data, disabled: true } }
+  ] } });
+  assert.equal(off.body.applied, 1);
+  await call(0, "/api/sync", { method: "POST", token: admin, body: { changes: [
+    { coll: "users", id: "u_ba1", data: { ...seen.body.records.find(x => x.id === "u_ba1").data, disabled: false } }
+  ] } });
 });
 
 test("ambassadors can log their own entry but not someone else's or another agency's", { skip: !DB }, async () => {
@@ -93,6 +115,16 @@ test("ambassadors can log their own entry but not someone else's or another agen
   ] } });
   assert.equal(r.body.applied, 1);
   assert.equal(r.body.rejected.length, 3);
+});
+
+test("an ambassador can add the new outlet they're logging at, but not change existing outlets", { skip: !DB }, async () => {
+  const r = await call(2, "/api/sync", { method: "POST", token: ba, body: { changes: [
+    { coll: "outlets", id: "o_new", data: { id: "o_new", name: "New Spot", vendorId: "v_a", source: "Ambassador", lat: 6.5, lng: 3.3 } },
+    { coll: "outlets", id: "o_x", data: { id: "o_x", name: "Not mine", vendorId: "v_a", source: "Upload" } }
+  ] } });
+  assert.equal(r.body.applied, 1); assert.equal(r.body.rejected[0].id, "o_x");
+  const again = await call(2, "/api/sync", { method: "POST", token: ba, body: { changes: [{ coll: "outlets", id: "o_new", data: { id: "o_new", name: "Renamed", vendorId: "v_a", source: "Ambassador" } }] } });
+  assert.equal(again.body.applied, 0);
 });
 
 test("incremental sync returns only what changed, including deletes", { skip: !DB }, async () => {
