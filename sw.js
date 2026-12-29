@@ -1,7 +1,7 @@
 // Trade Activate service worker: keeps the app opening when the network is weak.
 // The page and config.js are fetched fresh when online and served from cache when not.
 // Calls to the API (sign-in, sync, photos, live updates) always go straight to the network.
-const CACHE = "trade-activate-v6";
+const CACHE = "trade-activate-v7";
 const SHELL = [
   "./",
   "./index.html",

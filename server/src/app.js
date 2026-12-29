@@ -8,7 +8,7 @@
 //   PUT  /api/photos/:id         – { dataUrl, entryId, vendorId, meta }
 //   GET  /api/photos/:id
 //   GET  /api/events?token=…     – live "something changed" stream (Server-Sent Events)
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { config } from "./config.js";
 import { q, pool, COLLS, dbHealth, hashSecret, checkSecret } from "./db.js";
 import { cache, onChange } from "./cache.js";
@@ -20,6 +20,10 @@ const json = (res, status, body, extra = {}) => {
   res.end(JSON.stringify(body));
 };
 const fail = (status, message) => Object.assign(new Error(message), { status });
+// The demo sign-ins printed on the app's login screen. Their passwords are public, so no admin, manager or
+// supervisor account on the shared server may use one (a device's example data must never become a real login).
+const DEMO_HASHES = new Set(["Admin@123", "Manager@123", "Super@123"].map(pw => createHash("sha256").update("ta:" + pw).digest("hex")));
+const demoPassword = (role, hash) => role !== "ba" && DEMO_HASHES.has(String(hash));
 
 function cors(req, res) {
   const origin = req.headers.origin;
@@ -85,6 +89,7 @@ async function login(req) {
   const row = rows.find(r => checkSecret(hash, r.secret));
   if (!row) throw fail(401, "That sign-in didn't match an account. Check the details and try again.");
   if (row.data.disabled) throw fail(403, "This account has been switched off. Ask your vendor manager to turn it back on.");
+  if (demoPassword(row.data.role, hash)) throw fail(403, "This account uses a public demo password, so it can't sign in. Ask an admin to set a new password for it.");
   const token = randomBytes(32).toString("base64url");
   await cache.set("sess:" + token, row.id, config.sessionDays * 86400);
   await cache.del(key);
@@ -133,10 +138,12 @@ async function push(user, req) {
       let secret = rows[0]?.secret || null;
       if (after && coll === "users") {
         // keepSecret: a bulk upload from a device must not reset passwords people already use on the server
+        if (after.pw && demoPassword(after.role, after.pw) && !(ch.keepSecret && secret)) { rejected.push({ coll, id, reason: "That is a public demo password. Choose another one." }); continue; }
         if (after.pw && !(ch.keepSecret && secret)) secret = hashSecret(String(after.pw));
         delete after.pw;
         if (after.login) after.login = String(after.login).trim();
-        if (before?.owner) after.owner = true;
+        // Only the account the server created as owner is the owner; nobody can mark another account as one.
+        if (before?.owner) after.owner = true; else delete after.owner;
       }
       if (del) {
         await client.query("update records set deleted = true, seq = nextval('records_seq'), updated_at = now(), updated_by = $3 where coll = $1 and id = $2", [coll, id, user.id]);

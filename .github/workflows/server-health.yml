@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     if: vars.API_SERVERS != ''
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: 22 }
       - run: node scripts/check-servers.mjs ${{ vars.API_SERVERS }}
         shell: bash

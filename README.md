@@ -8,7 +8,17 @@ Trade Activate is a web app for trade marketing activations. Vendors (activation
 
 ![Trade Activate sign-in page](docs/screenshots/01-login.jpg)
 
-## What's new: shared backend and refreshed design
+## What's new: diagnostics and fixes (December 2026)
+
+- **Example data stays on device-only copies.** A phone or laptop that uses the shared server (for example on Vercel) no longer creates the example vendors, entries or demo sign-ins, and *Reset example data* is hidden there. Before, pressing it on a synced device deleted shared records and uploaded the demo logins with their public passwords.
+- **Offline work is no longer lost on reopen.** Entries saved without signal used to be dropped if the app was closed and reopened before they were sent.
+- **No more "1 change weren't allowed" on every open** for managers, supervisors and ambassadors.
+- **Ambassadors can add the outlet they're at** (from GPS) on the shared server; it used to be refused and undone.
+- **Server hardening**: the demo passwords `Admin@123`, `Manager@123` and `Super@123` can't be set or used to sign in on the shared server, and only the owner account the server created can be the owner. *Upload this device's data* skips demo sign-ins and example entries.
+- **Sturdier screens**: an incomplete record from the server or a spreadsheet (say, a vendor with no brands) no longer breaks the page.
+- **Upgrades**: ioredis 6.2, GitHub Actions checkout/setup-node v7, faster heat map drawing, and a new service worker cache so phones pick up this version.
+
+## Shared backend and refreshed design
 
 - **Shared data across every phone and laptop** (optional): a load balancer, three API servers, a connection pooler, Redis and a Supabase Postgres database, all on free plans. With no server set, the app works exactly as before on each device. See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for what each piece does and the 30-minute setup.
 - **Going live on Vercel + Supabase + Cloudflare**: Vercel hosts the app and its API from this repository, Supabase holds the data, Cloudflare points your domain at it. Steps in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#going-live-on-vercel--supabase--cloudflare-for-the-web-address).
@@ -76,7 +86,7 @@ Jay's own admin sign-in is `jay@tradeactivate.app`. The password was shared with
 | Supervisor, Kora Field Marketing | `aisha@kora.ng` | `Super@123` |
 | Brand Ambassadors | `BA-1001` to `BA-1012` | `1234` |
 
-The example vendors, people, outlets and photos are made up. An admin can wipe them under **Vendors & users → Reset example data**.
+The example vendors, people, outlets and photos are made up, and only appear on copies that keep data on the device (such as GitHub Pages). An admin can wipe them under **Vendors & users → Reset example data**. A copy that uses the shared server never creates them, and the shared server refuses the demo passwords for admin, manager and supervisor accounts.
 
 ## Features
 
